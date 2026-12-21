@@ -9,6 +9,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 import javax.enterprise.event.Event;
 import javax.json.Json;
 import javax.json.JsonObject;
@@ -35,7 +37,7 @@ public final class ReplicantEndpointTest {
 
         fixture.endpoint.onOpen(fixture.session);
 
-        verify(fixture.sessionManager).createSession(fixture.session, fixture.authorization);
+        verify(fixture.sessionManager).createSession(eq(fixture.session), eq(fixture.authorization), any());
         verify(fixture.addedEvent).fire(new ReplicantSessionAdded(fixture.replicantSessionId));
 
         final var response = getLastSentMessage(fixture);
@@ -54,13 +56,34 @@ public final class ReplicantEndpointTest {
 
         verify(fixture.session)
                 .close(argThat(reason -> CloseReason.CloseCodes.VIOLATED_POLICY == reason.getCloseCode()));
-        verify(fixture.sessionManager, never()).createSession(any(), any());
+        verify(fixture.sessionManager, never()).createSession(any(), any(), any());
         verifyNoInteractions(fixture.addedEvent);
-        try {
-            verify(fixture.remote, never()).sendText(anyString());
-        } catch (final IOException e) {
-            throw new AssertionError(e);
-        }
+        verify(fixture.remote, never()).sendText(anyString());
+    }
+
+    @Test
+    public void failedErrorWriteRetiresSessionAndClosesOnceOutsideRequest() throws IOException {
+        final var fixture = newFixture();
+        final var manager = new ReplicantSessionManagerImpl();
+        final var executor = mock(ExecutorService.class);
+        setField(fixture.endpoint, "_sessionManager", manager);
+        setField(fixture.endpoint, "_closeExecutor", executor);
+        fixture.endpoint.onOpen(fixture.session);
+        final var session = Objects.requireNonNull(manager.getSession(fixture.replicantSessionId));
+        when(fixture.remote.sendText(anyString())).thenThrow(new IllegalStateException("Disconnected"));
+        fixture.endpoint.onError(fixture.session, new IOException("Write failed"));
+        assertFalse(session.isOpen());
+        verify(fixture.session, never()).close();
+        verify(fixture.session, never()).close(any());
+        fixture.endpoint.onMessage(fixture.session, createPingCommand(1));
+        verifyNoInteractions(fixture.updatedEvent);
+        final var cleanup = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+        verify(executor).execute(cleanup.capture());
+        cleanup.getValue().run();
+        fixture.endpoint.onClose(fixture.session);
+        assertNull(manager.getSession(fixture.replicantSessionId));
+        verify(fixture.session).close();
+        verify(fixture.removedEvent).fire(new ReplicantSessionRemoved(fixture.replicantSessionId));
     }
 
     @Test
@@ -93,7 +116,7 @@ public final class ReplicantEndpointTest {
         final var fixture = newFixture();
         final var manager = new ReplicantSessionManagerImpl();
         setField(fixture.endpoint, "_sessionManager", manager);
-        final var original = manager.createSession(fixture.session, fixture.authorization);
+        final var original = manager.createSession(fixture.session, fixture.authorization, ReplicantSession::close);
         final var replacementSocket = mock(Session.class);
         when(replacementSocket.getId()).thenReturn(fixture.replicantSessionId);
         when(replacementSocket.isOpen()).thenReturn(true);
@@ -101,7 +124,7 @@ public final class ReplicantEndpointTest {
         doAnswer(invocation -> {
                     assertSame(manager.getSession(fixture.replicantSessionId), original);
                     when(fixture.session.isOpen()).thenReturn(false);
-                    manager.createSession(replacementSocket, replacementAuthorization);
+                    manager.createSession(replacementSocket, replacementAuthorization, ReplicantSession::close);
                     return null;
                 })
                 .when(fixture.session)
@@ -129,13 +152,13 @@ public final class ReplicantEndpointTest {
         final var fixture = newFixture();
         final var manager = new ReplicantSessionManagerImpl();
         setField(fixture.endpoint, "_sessionManager", manager);
-        manager.createSession(fixture.session, fixture.authorization);
+        manager.createSession(fixture.session, fixture.authorization, ReplicantSession::close);
         final var replacementSocket = mock(Session.class);
         when(replacementSocket.getId()).thenReturn(fixture.replicantSessionId);
         final var replacementAuthorization = mock(ReplicantSessionAuthorization.class);
         doAnswer(invocation -> {
                     manager.removeAllSessions();
-                    manager.createSession(replacementSocket, replacementAuthorization);
+                    manager.createSession(replacementSocket, replacementAuthorization, ReplicantSession::close);
                     return null;
                 })
                 .when(fixture.removedEvent)
@@ -589,11 +612,7 @@ public final class ReplicantEndpointTest {
     @NonNull
     private JsonObject getLastSentMessage(@NonNull final EndpointFixture fixture) {
         final var captor = org.mockito.ArgumentCaptor.forClass(String.class);
-        try {
-            verify(fixture.remote, atLeastOnce()).sendText(captor.capture());
-        } catch (final IOException ioe) {
-            throw new AssertionError(ioe);
-        }
+        verify(fixture.remote, atLeastOnce()).sendText(captor.capture());
         final var message = captor.getValue();
         return Json.createReader(new StringReader(message)).readObject();
     }
@@ -617,15 +636,17 @@ public final class ReplicantEndpointTest {
         setField(endpoint, "_replicantSessionRemovedEvent", removedEvent);
 
         final var session = mock(Session.class);
-        final var remote = mock(RemoteEndpoint.Basic.class);
+        final var remote = mock(RemoteEndpoint.Async.class);
         final var replicantSessionId = "session-1";
         when(session.getId()).thenReturn(replicantSessionId);
         when(session.isOpen()).thenReturn(true);
-        when(session.getBasicRemote()).thenReturn(remote);
+        when(session.getAsyncRemote()).thenReturn(remote);
+        when(remote.sendText(anyString())).thenReturn(CompletableFuture.completedFuture(null));
         final var authorization = new TestAuthorization();
-        final var replicantSession = new ReplicantSession(session, authorization);
+        final var replicantSession = new ReplicantSession(session, authorization, ReplicantSession::close);
         when(handshakeAuthenticator.authenticate(session)).thenReturn(authorization);
-        when(sessionManager.createSession(session, authorization)).thenReturn(replicantSession);
+        when(sessionManager.createSession(eq(session), eq(authorization), any()))
+                .thenReturn(replicantSession);
         when(sessionManager.getSession(replicantSessionId)).thenReturn(replicantSession);
         when(sessionManager.getSystemSchema()).thenReturn(newSystemSchema());
 
@@ -713,7 +734,7 @@ public final class ReplicantEndpointTest {
             @NonNull Event<ReplicantSessionUpdated> updatedEvent,
             @NonNull Event<ReplicantSessionRemoved> removedEvent,
             @NonNull Session session,
-            RemoteEndpoint.@NonNull Basic remote,
+            RemoteEndpoint.@NonNull Async remote,
             @NonNull String replicantSessionId,
             @NonNull ReplicantSession replicantSession,
             @NonNull TestAuthorization authorization) {}

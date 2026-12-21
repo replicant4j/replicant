@@ -7,19 +7,72 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.json.Json;
 import javax.websocket.CloseReason;
+import javax.websocket.RemoteEndpoint;
 import javax.websocket.Session;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 import replicant.server.ChangeSet;
 import replicant.server.ValueUtil;
 
 public class ReplicantMessageBrokerImplTest {
+    @DataProvider
+    public Object[][] writeFailures() {
+        return new Object[][] {{new TimeoutException()}, {new InterruptedException()}};
+    }
+
+    @Test(dataProvider = "writeFailures")
+    public void failedWriteReleasesWorkerAndPreservesOtherSessions(final Exception failure)
+            throws ExecutionException, InterruptedException, TimeoutException {
+        final var broker = new TestReplicantMessageBrokerImpl();
+        broker.setMaxConcurrentDrainTasks(1);
+        final var socket = mock(Session.class);
+        when(socket.getId()).thenReturn("stalled");
+        when(socket.isOpen()).thenReturn(true);
+        final var cleanup = new ArrayList<ReplicantSession>();
+        final var stalled = new ReplicantSession(socket, null, cleanup::add);
+        final var other = newSession();
+        final var remote = mock(RemoteEndpoint.Async.class);
+        when(socket.getAsyncRemote()).thenReturn(remote);
+        @SuppressWarnings("unchecked")
+        final Future<@Nullable Void> write = mock(Future.class);
+        when(remote.sendText(anyString())).thenReturn(write);
+        when(write.get(anyLong(), any())).thenThrow(failure);
+        when(broker._sessionManager.sendChangeSet(eq(stalled), any()))
+                .thenAnswer(invocation -> stalled.sendText("first"));
+
+        queuePacket(broker, stalled);
+        queuePacket(broker, stalled);
+        final var next = queuePacket(broker, other);
+        final var interrupted = failure instanceof InterruptedException;
+        try {
+            broker.runNextDrainTask();
+            assertEquals(Thread.currentThread().isInterrupted(), interrupted);
+        } finally {
+            Thread.interrupted();
+        }
+        assertFalse(stalled.isOpen());
+        assertEquals(cleanup, List.of(stalled));
+        verify(broker._sessionManager).sendChangeSet(eq(stalled), any());
+        if (interrupted) {
+            verify(broker._sessionManager, never()).sendChangeSet(eq(other), any());
+            broker.runNextDrainTask();
+        }
+        assertTrue(other.isOpen());
+        verifySendOnce(broker, other, next);
+        assertEquals(broker.getActiveDrainTaskCount(), 0);
+        assertEquals(broker.getWorkStateCount(), 0);
+    }
+
     @Test
     public void basicOperation() {
         final var session = newSession();

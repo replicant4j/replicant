@@ -3,6 +3,7 @@ package replicant.server.transport;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.function.Consumer;
 import javax.json.JsonObject;
 import javax.websocket.Session;
 import org.jspecify.annotations.NonNull;
@@ -49,11 +50,14 @@ public interface ReplicantSessionManager {
      * Create replicant session for specified WebSocket session.
      * It is assumed the username has already been authenticated and this is just tracking the session.
      *
+     * @param onSendFailure schedules cleanup of the failed connection outside the caller's locks.
      * @return the new session.
      */
     @NonNull
     ReplicantSession createSession(
-            @NonNull Session webSocketSession, @NonNull ReplicantSessionAuthorization authorization);
+            @NonNull Session webSocketSession,
+            @NonNull ReplicantSessionAuthorization authorization,
+            Consumer<ReplicantSession> onSendFailure);
 
     /**
      * @return the System Schema for the replicated system.

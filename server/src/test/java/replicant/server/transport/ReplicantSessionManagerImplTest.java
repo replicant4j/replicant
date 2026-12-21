@@ -12,6 +12,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -53,7 +54,8 @@ public class ReplicantSessionManagerImplTest {
         when(webSocket.getId()).thenReturn("ping-session");
         when(webSocket.isOpen()).thenReturn(true);
         when(webSocket.getBasicRemote()).thenReturn(remote);
-        final var session = manager.createSession(webSocket, mock(ReplicantSessionAuthorization.class));
+        final var session =
+                manager.createSession(webSocket, mock(ReplicantSessionAuthorization.class), ReplicantSession::close);
         final var pingStarted = new CountDownLatch(1);
         final var releasePing = new CountDownLatch(1);
         doAnswer(invocation -> {
@@ -76,7 +78,8 @@ public class ReplicantSessionManagerImplTest {
                 when(newWebSocket.getId()).thenReturn("new-session");
                 when(newWebSocket.isOpen()).thenReturn(true);
                 when(newWebSocket.getBasicRemote()).thenReturn(newRemote);
-                final var created = manager.createSession(newWebSocket, mock(ReplicantSessionAuthorization.class));
+                final var created = manager.createSession(
+                        newWebSocket, mock(ReplicantSessionAuthorization.class), ReplicantSession::close);
                 manager.invalidateSession(session);
                 assertNull(manager.getSession("ping-session"));
                 return created;
@@ -182,7 +185,7 @@ public class ReplicantSessionManagerImplTest {
     public void sendChangeSet_invalidAuthorizationDoesNotProcessPacket() throws Exception {
         final var authorization = mock(ReplicantSessionAuthorization.class);
         when(authorization.runIfValid(any())).thenReturn(false);
-        final var session = new ReplicantSession(mock(Session.class), authorization);
+        final var session = new ReplicantSession(mock(Session.class), authorization, ReplicantSession::close);
         final var manager = new ReplicantSessionManagerImpl();
         final var packet = new Packet(false, null, null, null, List.of(), new ChangeSet());
 
@@ -199,10 +202,11 @@ public class ReplicantSessionManagerImplTest {
         final var manager = createManager(serverAdapter, mock(ReplicantMessageBroker.class));
 
         final var webSocketSession = mock(Session.class);
-        final var remote = mock(RemoteEndpoint.Basic.class);
+        final var remote = mock(RemoteEndpoint.Async.class);
         when(webSocketSession.getId()).thenReturn("session-1");
         when(webSocketSession.isOpen()).thenReturn(true);
-        when(webSocketSession.getBasicRemote()).thenReturn(remote);
+        when(webSocketSession.getAsyncRemote()).thenReturn(remote);
+        when(remote.sendText(anyString())).thenReturn(CompletableFuture.completedFuture(null));
         final var session = new ReplicantSession(webSocketSession);
 
         final var datasetAddress = DatasetAddress.of(0);
@@ -236,10 +240,11 @@ public class ReplicantSessionManagerImplTest {
         setField(manager, "_serverAdapter", serverAdapter);
 
         final var webSocketSession = mock(Session.class);
-        final var remote = mock(RemoteEndpoint.Basic.class);
+        final var remote = mock(RemoteEndpoint.Async.class);
         when(webSocketSession.getId()).thenReturn("session-1");
         when(webSocketSession.isOpen()).thenReturn(true);
-        when(webSocketSession.getBasicRemote()).thenReturn(remote);
+        when(webSocketSession.getAsyncRemote()).thenReturn(remote);
+        when(remote.sendText(anyString())).thenReturn(CompletableFuture.completedFuture(null));
 
         final var session = new ReplicantSession(webSocketSession);
         final var datasetAddress = DatasetAddress.of(0);
@@ -283,10 +288,11 @@ public class ReplicantSessionManagerImplTest {
         setField(manager, "_registry", TransactionSynchronizationRegistryUtil.lookup());
 
         final var webSocketSession = mock(Session.class);
-        final var remote = mock(RemoteEndpoint.Basic.class);
+        final var remote = mock(RemoteEndpoint.Async.class);
         when(webSocketSession.getId()).thenReturn("session-1");
         when(webSocketSession.isOpen()).thenReturn(true);
-        when(webSocketSession.getBasicRemote()).thenReturn(remote);
+        when(webSocketSession.getAsyncRemote()).thenReturn(remote);
+        when(remote.sendText(anyString())).thenReturn(CompletableFuture.completedFuture(null));
 
         final var session = new ReplicantSession(webSocketSession);
 
@@ -370,10 +376,11 @@ public class ReplicantSessionManagerImplTest {
         final var manager = createManager(serverAdapter, mock(ReplicantMessageBroker.class));
 
         final var webSocketSession = mock(Session.class);
-        final var remote = mock(RemoteEndpoint.Basic.class);
+        final var remote = mock(RemoteEndpoint.Async.class);
         when(webSocketSession.getId()).thenReturn("session-1");
         when(webSocketSession.isOpen()).thenReturn(true);
-        when(webSocketSession.getBasicRemote()).thenReturn(remote);
+        when(webSocketSession.getAsyncRemote()).thenReturn(remote);
+        when(remote.sendText(anyString())).thenReturn(CompletableFuture.completedFuture(null));
         final var session = new ReplicantSession(webSocketSession);
 
         final var sourceDatasetAddress = DatasetAddress.of(0, 10);
@@ -1268,7 +1275,8 @@ public class ReplicantSessionManagerImplTest {
         when(webSocketSession.getId()).thenReturn("session-1");
         when(webSocketSession.isOpen()).thenReturn(true);
 
-        final var session = manager.createSession(webSocketSession, mock(ReplicantSessionAuthorization.class));
+        final var session = manager.createSession(
+                webSocketSession, mock(ReplicantSessionAuthorization.class), ReplicantSession::close);
         assertNotNull(manager.getSession("session-1"));
 
         manager.invalidateSession(session);
@@ -1313,14 +1321,16 @@ public class ReplicantSessionManagerImplTest {
         final var webSocketSession = mock(Session.class);
         when(webSocketSession.getId()).thenReturn("session-1");
         when(webSocketSession.isOpen()).thenReturn(true);
-        final var session = manager.createSession(webSocketSession, mock(ReplicantSessionAuthorization.class));
+        final var session = manager.createSession(
+                webSocketSession, mock(ReplicantSessionAuthorization.class), ReplicantSession::close);
         final var replacementWebSocketSession = mock(Session.class);
         when(replacementWebSocketSession.getId()).thenReturn("session-1");
         final var replacementAuthorization = mock(ReplicantSessionAuthorization.class);
         doAnswer(invocation -> {
                     // The endpoint looks up the closing session before publishing its removal event.
                     assertSame(manager.getSession("session-1"), session);
-                    manager.createSession(replacementWebSocketSession, replacementAuthorization);
+                    manager.createSession(
+                            replacementWebSocketSession, replacementAuthorization, ReplicantSession::close);
                     return null;
                 })
                 .when(webSocketSession)
@@ -1350,7 +1360,7 @@ public class ReplicantSessionManagerImplTest {
                 })
                 .when(authorization)
                 .close();
-        final var session = manager.createSession(webSocketSession, authorization);
+        final var session = manager.createSession(webSocketSession, authorization, ReplicantSession::close);
         final var executor = Executors.newFixedThreadPool(2);
         try {
             final var removal = executor.submit(() -> {
@@ -1371,7 +1381,8 @@ public class ReplicantSessionManagerImplTest {
                 }
                 final var newWebSocketSession = mock(Session.class);
                 when(newWebSocketSession.getId()).thenReturn("session-2");
-                return manager.createSession(newWebSocketSession, mock(ReplicantSessionAuthorization.class));
+                return manager.createSession(
+                        newWebSocketSession, mock(ReplicantSessionAuthorization.class), ReplicantSession::close);
             });
             // A request holding the authentication gate must be able to read the registry before close returns.
             final var newSession = replacement.get(5, TimeUnit.SECONDS);
@@ -1450,10 +1461,11 @@ public class ReplicantSessionManagerImplTest {
         final var manager = createManager(serverAdapter, mock(ReplicantMessageBroker.class));
 
         final var webSocketSession = mock(Session.class);
-        final var remote = mock(RemoteEndpoint.Basic.class);
+        final var remote = mock(RemoteEndpoint.Async.class);
         when(webSocketSession.getId()).thenReturn("session-1");
         when(webSocketSession.isOpen()).thenReturn(true);
-        when(webSocketSession.getBasicRemote()).thenReturn(remote);
+        when(webSocketSession.getAsyncRemote()).thenReturn(remote);
+        when(remote.sendText(anyString())).thenReturn(CompletableFuture.completedFuture(null));
         final var session = new ReplicantSession(webSocketSession);
 
         final var sourceDatasetAddress = DatasetAddress.of(0, 10);
@@ -1515,10 +1527,11 @@ public class ReplicantSessionManagerImplTest {
         final var manager = createManager(serverAdapter, mock(ReplicantMessageBroker.class));
 
         final var webSocketSession = mock(Session.class);
-        final var remote = mock(RemoteEndpoint.Basic.class);
+        final var remote = mock(RemoteEndpoint.Async.class);
         when(webSocketSession.getId()).thenReturn("session-1");
         when(webSocketSession.isOpen()).thenReturn(true);
-        when(webSocketSession.getBasicRemote()).thenReturn(remote);
+        when(webSocketSession.getAsyncRemote()).thenReturn(remote);
+        when(remote.sendText(anyString())).thenReturn(CompletableFuture.completedFuture(null));
         final var session = new ReplicantSession(webSocketSession);
 
         final var sourceAddressA = DatasetAddress.of(0, 10, "fi-a");
@@ -1640,10 +1653,11 @@ public class ReplicantSessionManagerImplTest {
     @NonNull
     private ReplicantSession createOpenSession() {
         final var webSocketSession = mock(Session.class);
-        final var remote = mock(RemoteEndpoint.Basic.class);
+        final var remote = mock(RemoteEndpoint.Async.class);
         when(webSocketSession.getId()).thenReturn("session-1");
         when(webSocketSession.isOpen()).thenReturn(true);
-        when(webSocketSession.getBasicRemote()).thenReturn(remote);
+        when(webSocketSession.getAsyncRemote()).thenReturn(remote);
+        when(remote.sendText(anyString())).thenReturn(CompletableFuture.completedFuture(null));
         return new ReplicantSession(webSocketSession);
     }
 

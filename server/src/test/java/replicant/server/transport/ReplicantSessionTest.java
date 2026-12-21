@@ -5,17 +5,22 @@ import static org.testng.Assert.*;
 
 import java.io.IOException;
 import java.io.StringReader;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.json.Json;
 import javax.json.JsonObject;
 import javax.websocket.CloseReason;
@@ -37,7 +42,7 @@ public class ReplicantSessionTest {
     public void close_allowsConcurrentCloseDuringAuthorizationCleanup()
             throws ExecutionException, InterruptedException, TimeoutException {
         final var authorization = mock(ReplicantSessionAuthorization.class);
-        final var session = new ReplicantSession(mock(Session.class), authorization);
+        final var session = new ReplicantSession(mock(Session.class), authorization, ReplicantSession::close);
         final var closeStarted = new CountDownLatch(1);
         final var releaseClose = new CountDownLatch(1);
         doAnswer(invocation -> {
@@ -76,7 +81,7 @@ public class ReplicantSessionTest {
         final var initialPrincipal = new Object();
         when(authorization.getPrincipal()).thenReturn(initialPrincipal);
 
-        final var session = new ReplicantSession(mock(Session.class), authorization);
+        final var session = new ReplicantSession(mock(Session.class), authorization, ReplicantSession::close);
         assertSame(session.getPrincipal(), initialPrincipal);
 
         final var replacementPrincipal = new Object();
@@ -225,11 +230,74 @@ public class ReplicantSessionTest {
     }
 
     @Test
-    public void sendPacket_emitsChangeSet() throws IOException {
+    public void sendTimeoutRetiresSessionBeforeTransportCloses()
+            throws ExecutionException, InterruptedException, TimeoutException {
+        final var socket = mock(Session.class);
+        final var remote = mock(RemoteEndpoint.Async.class);
+        @SuppressWarnings("unchecked")
+        final Future<@Nullable Void> result = mock(Future.class);
+        when(socket.isOpen()).thenReturn(true);
+        when(socket.getAsyncRemote()).thenReturn(remote);
+        when(remote.sendText(anyString())).thenReturn(result);
+        when(result.get(10, TimeUnit.SECONDS)).thenThrow(new TimeoutException());
+        final var failed = new ArrayList<ReplicantSession>();
+        final var session = new ReplicantSession(socket, null, failed::add);
+        session.getLock().lock();
+        try {
+            assertFalse(session.sendChangeSet(1, null, null, new ChangeSet()));
+            assertFalse(session.isOpen());
+            assertTrue(session.isWebSocketOpen());
+            assertFalse(session.sendText("later"));
+            verify(remote).sendText(anyString());
+            assertEquals(failed, List.of(session));
+        } finally {
+            session.getLock().unlock();
+        }
+    }
+
+    @Test
+    public void rejectedCleanupIsRetriedWithoutReopeningTheConnection() throws IOException {
+        final var socket = mock(Session.class);
+        when(socket.isOpen()).thenReturn(true);
+        when(socket.getAsyncRemote()).thenThrow(new IllegalStateException());
+        final var attempts = new AtomicInteger();
+        final var session = new ReplicantSession(socket, null, failed -> {
+            if (1 == attempts.incrementAndGet()) {
+                throw new RejectedExecutionException();
+            }
+            failed.close();
+        });
+        assertFalse(session.sendText("first"));
+        assertFalse(session.isOpen());
+        verify(socket, never()).close();
+        session.retryFailedClose();
+        session.retryFailedClose();
+        verify(socket).close();
+        assertFalse(session.isOpen());
+    }
+
+    @Test
+    public void failedWritesCloseTheSession() throws IOException {
+        final var socket = mock(Session.class);
+        final var remote = mock(RemoteEndpoint.Async.class);
+        when(socket.isOpen()).thenReturn(true);
+        when(socket.getAsyncRemote()).thenReturn(remote);
+        when(remote.sendText(anyString()))
+                .thenReturn(CompletableFuture.failedFuture(new IOException()))
+                .thenThrow(new IllegalStateException("Disconnected"));
+
+        assertFalse(new ReplicantSession(socket).sendText("first"));
+        assertFalse(new ReplicantSession(socket).sendText("second"));
+        verify(socket, times(2)).close();
+    }
+
+    @Test
+    public void sendPacket_emitsChangeSet() {
         final var webSocketSession = mock(Session.class);
-        final var remote = mock(RemoteEndpoint.Basic.class);
+        final var remote = mock(RemoteEndpoint.Async.class);
         when(webSocketSession.isOpen()).thenReturn(true);
-        when(webSocketSession.getBasicRemote()).thenReturn(remote);
+        when(webSocketSession.getAsyncRemote()).thenReturn(remote);
+        when(remote.sendText(anyString())).thenReturn(CompletableFuture.completedFuture(null));
 
         final var session = new ReplicantSession(webSocketSession);
         session.getLock().lock();

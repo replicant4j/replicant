@@ -5,13 +5,5 @@
 
 derive_targets_from_directories: true
 allow_manual_targets_sync: true
-java_source_root_optimization_enable: true
-java_source_root_optimization_patterns:
-  client/src/main/java
-  client/src/test/java
-  shared/src/main/java
-  server/src/main/java
-  server/src/test/java
-  tools/release
 
 directories: .

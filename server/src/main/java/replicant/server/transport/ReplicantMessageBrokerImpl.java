@@ -253,6 +253,10 @@ public class ReplicantMessageBrokerImpl implements ReplicantMessageBroker {
         }
     }
 
+    private static boolean isCurrentThreadInterrupted() {
+        return Thread.currentThread().isInterrupted();
+    }
+
     @SuppressWarnings({"deprecation", "RedundantSuppression"})
     private boolean drainQueuedSessions() {
         var sessionsPolled = 0;
@@ -261,7 +265,7 @@ public class ReplicantMessageBrokerImpl implements ReplicantMessageBroker {
         var sessionsSkipped = 0;
         var madeProgress = false;
         final var processedReplicantSessionIds = new HashSet<String>();
-        for (var i = 0; i < _maxSessionsPerDrainTask; i++) {
+        for (var i = 0; !isCurrentThreadInterrupted() && i < _maxSessionsPerDrainTask; i++) {
             final var session = _queue.poll();
             if (null == session) {
                 break;
@@ -337,7 +341,7 @@ public class ReplicantMessageBrokerImpl implements ReplicantMessageBroker {
         try {
             var packetsProcessed = 0;
             var emptyPacketsSkipped = 0;
-            for (var i = 0; i < _maxPacketsPerRun; i++) {
+            for (var i = 0; !isCurrentThreadInterrupted() && i < _maxPacketsPerRun; i++) {
                 final var packet = session.popPendingPacket();
                 currentPacket = packet;
                 if (null == packet) {

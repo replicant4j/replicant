@@ -271,10 +271,16 @@ qualified CDI producers. The broker coalesces work by session, so one session is
 drain task at a time, and hot sessions are yielded after a bounded packet batch so other sessions can make
 progress.
 
-Replicant expects these managed executor JNDI resources:
+Replicant waits up to ten seconds for each WebSocket text write to complete. A timeout or send failure
+retires that connection immediately. A dedicated managed executor closes failed connections independently of
+delivery workers. Session maintenance retries rejected cleanup submissions. Clients reconnect and reconcile
+their subscriptions. A timed-out message may have reached the peer, so Replicant does not replay it.
 
-* `java:replicant/concurrent/ManagedExecutorService`
-* `java:replicant/concurrent/ManagedScheduledExecutorService`
+Provision these managed executor JNDI resources before deploying Replicant:
+
+* `replicant/concurrent/ManagedExecutorService`
+* `replicant/concurrent/CleanupManagedExecutorService` for failed WebSocket cleanup
+* `replicant/concurrent/ManagedScheduledExecutorService`
 
 The broker reads optional component environment entries from `java:comp/env` during startup:
 

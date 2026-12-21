@@ -14,7 +14,10 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.json.JsonObject;
@@ -62,14 +65,23 @@ public final class ReplicantSession implements Serializable, Closeable {
     @Nullable
     private Object _principal;
 
+    private final Consumer<ReplicantSession> _onSendFailure;
+    private final AtomicBoolean _sendFailed = new AtomicBoolean();
+    private volatile boolean _retryFailedClose;
     private boolean _authorizationClosed;
 
     public ReplicantSession(@NonNull final Session webSocketSession) {
-        this(webSocketSession, null);
+        this(webSocketSession, null, ReplicantSession::close);
     }
 
+    /**
+     * @param onSendFailure schedules cleanup outside the connection and authorization locks.
+     */
     public ReplicantSession(
-            @NonNull final Session webSocketSession, @Nullable final ReplicantSessionAuthorization authorization) {
+            @NonNull final Session webSocketSession,
+            @Nullable final ReplicantSessionAuthorization authorization,
+            final Consumer<ReplicantSession> onSendFailure) {
+        _onSendFailure = onSendFailure;
         _webSocketSession = Objects.requireNonNull(webSocketSession);
         _authorization = authorization;
         _principal = null == authorization ? null : authorization.getPrincipal();
@@ -100,14 +112,14 @@ public final class ReplicantSession implements Serializable, Closeable {
 
     public void close(@NonNull final CloseReason closeReason) {
         releaseAuthorization();
-        if (isOpen()) {
+        if (isWebSocketOpen()) {
             LOG.log(
                     Level.FINE,
                     () -> "Closing websocket for Replicant Session ID " + getReplicantSessionId() + " with "
                             + closeReason);
             try {
                 _webSocketSession.close(closeReason);
-            } catch (final IOException ioe) {
+            } catch (final IOException | IllegalStateException ioe) {
                 LOG.log(
                         Level.FINE,
                         () -> "Websocket close for Replicant Session ID " + getReplicantSessionId()
@@ -124,11 +136,11 @@ public final class ReplicantSession implements Serializable, Closeable {
     @Override
     public void close() {
         releaseAuthorization();
-        if (isOpen()) {
+        if (isWebSocketOpen()) {
             LOG.log(Level.FINE, () -> "Closing websocket for Replicant Session ID " + getReplicantSessionId());
             try {
                 _webSocketSession.close();
-            } catch (final IOException ioe) {
+            } catch (final IOException | IllegalStateException ioe) {
                 LOG.log(
                         Level.FINE,
                         () -> "Websocket close for Replicant Session ID " + getReplicantSessionId()
@@ -168,8 +180,44 @@ public final class ReplicantSession implements Serializable, Closeable {
         }
     }
 
+    /** A failed send retires the session even while its WebSocket is still open. */
     public boolean isOpen() {
+        return !_sendFailed.get() && isWebSocketOpen();
+    }
+
+    boolean isWebSocketOpen() {
         return _webSocketSession.isOpen();
+    }
+
+    /** Stop all further delivery before starting cleanup, even if transport close stalls. */
+    public boolean sendText(final String message) {
+        if (!isOpen()) {
+            return false;
+        }
+        if (WebSocketUtil.sendText(_webSocketSession, message)) {
+            return true;
+        }
+        if (_sendFailed.compareAndSet(false, true)) {
+            scheduleFailedClose();
+        }
+        return false;
+    }
+
+    private void scheduleFailedClose() {
+        try {
+            _onSendFailure.accept(this);
+        } catch (final RejectedExecutionException e) {
+            // Leave the connection retired. Never fall back to closing on the drain worker.
+            _retryFailedClose = true;
+            LOG.log(Level.WARNING, "event=websocket.close.rejected webSocketSessionId=" + getReplicantSessionId(), e);
+        }
+    }
+
+    void retryFailedClose() {
+        if (_retryFailedClose) {
+            _retryFailedClose = false;
+            scheduleFailedClose();
+        }
     }
 
     @NonNull
@@ -265,8 +313,9 @@ public final class ReplicantSession implements Serializable, Closeable {
      * @param datasetCacheVersion the opaque Dataset Cache Version, or null when the Change Set does not represent a
      *                            Cacheable Dataset.
      * @param changeSet the Change Set to send.
+     * @return whether the transport completed the write.
      */
-    public void sendChangeSet(
+    public boolean sendChangeSet(
             @Nullable final Integer requestId,
             @Nullable final JsonValue commandResult,
             @Nullable final String datasetCacheVersion,
@@ -279,12 +328,7 @@ public final class ReplicantSession implements Serializable, Closeable {
                 Level.FINE,
                 () -> "Sending Change Set for Replicant Session ID " + getReplicantSessionId() + " with payload "
                         + encodedChangeSet);
-        if (!WebSocketUtil.sendText(getWebSocketSession(), encodedChangeSet)) {
-            LOG.log(
-                    Level.FINE,
-                    () -> "Failed to send Change Set for Replicant Session ID " + getReplicantSessionId()
-                            + " with payload " + encodedChangeSet);
-        }
+        return sendText(encodedChangeSet);
     }
 
     void ensureLockedByCurrentThread() {

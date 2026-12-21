@@ -5,6 +5,7 @@ import java.io.StringReader;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.enterprise.context.ApplicationScoped;
@@ -25,6 +26,7 @@ import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 import replicant.server.DatasetAddress;
 import replicant.server.json.JsonEncoder;
+import replicant.server.runtime.ReplicantSystem;
 import replicant.server.transport.Dataset;
 import replicant.server.transport.ReplicantSession;
 import replicant.server.transport.ReplicantSessionManager;
@@ -38,6 +40,11 @@ import replicant.shared.SharedConstants;
 public class ReplicantEndpoint {
     @NonNull
     protected static final Logger LOG = Logger.getLogger(ReplicantEndpoint.class.getName());
+
+    // A slow transport close must not occupy a broker worker or its retry scheduler.
+    @Inject
+    @ReplicantSystem("CleanupExecutorService")
+    private ExecutorService _closeExecutor;
 
     @Inject
     private ReplicantSessionManager _sessionManager;
@@ -63,7 +70,8 @@ public class ReplicantEndpoint {
         }
         final ReplicantSession newReplicantSession;
         try {
-            newReplicantSession = _sessionManager.createSession(session, authorization);
+            newReplicantSession =
+                    _sessionManager.createSession(session, authorization, this::scheduleFailedSessionClose);
         } catch (final RuntimeException e) {
             authorization.close();
             throw e;
@@ -77,8 +85,8 @@ public class ReplicantEndpoint {
 
         _replicantSessionAddedEventEvent.fire(new ReplicantSessionAdded(newReplicantSession.getReplicantSessionId()));
 
-        WebSocketUtil.sendText(
-                session, JsonEncoder.encodeSessionCreatedMessage(newReplicantSession.getReplicantSessionId()));
+        newReplicantSession.sendText(
+                JsonEncoder.encodeSessionCreatedMessage(newReplicantSession.getReplicantSessionId()));
     }
 
     @OnMessage
@@ -106,12 +114,12 @@ public class ReplicantEndpoint {
             requestId = request.getInt(Messages.Common.REQUEST_ID);
         } catch (final Throwable ignored) {
             if (!runIfValid(replicantSession, () -> onMalformedMessage(replicantSession, message))) {
-                sendErrorAndClose(session, "Replicant session not authorized");
+                sendErrorAndClose(replicantSession, "Replicant session not authorized");
             }
             return;
         }
         if (!runIfValid(replicantSession, () -> processRequest(replicantSession, request, type, requestId))) {
-            sendErrorAndClose(session, "Replicant session not authorized");
+            sendErrorAndClose(replicantSession, "Replicant session not authorized");
         }
     }
 
@@ -119,8 +127,7 @@ public class ReplicantEndpoint {
             @NonNull final ReplicantSession replicantSession,
             @NonNull final JsonObject request,
             @NonNull final String type,
-            final int requestId)
-            throws IOException {
+            final int requestId) {
         try {
             //noinspection IfCanBeSwitch
             if (Messages.C2S_Type.COMMAND.equals(type)) {
@@ -134,7 +141,7 @@ public class ReplicantEndpoint {
             } else if (Messages.C2S_Type.DATASET_CACHE_VERSIONS.equals(type)) {
                 onDatasetCacheVersions(replicantSession, request);
             } else if (Messages.C2S_Type.PING.equals(type)) {
-                sendOk(replicantSession.getWebSocketSession(), requestId);
+                sendOk(replicantSession, requestId);
             } else if (Messages.C2S_Type.SUB.equals(type)) {
                 onSubscribe(replicantSession, request);
             } else if (Messages.C2S_Type.BULK_SUB.equals(type)) {
@@ -152,8 +159,8 @@ public class ReplicantEndpoint {
         }
     }
 
-    private void sendOk(@NonNull final Session session, final int requestId) {
-        WebSocketUtil.sendText(session, JsonEncoder.encodeOkMessage(requestId));
+    private void sendOk(@NonNull final ReplicantSession session, final int requestId) {
+        session.sendText(JsonEncoder.encodeOkMessage(requestId));
     }
 
     private static boolean runIfValid(
@@ -164,7 +171,7 @@ public class ReplicantEndpoint {
         final var lock = session.getLock();
         lock.lock();
         try {
-            return session.runIfValid(action);
+            return session.isOpen() && session.runIfValid(action);
         } finally {
             lock.unlock();
         }
@@ -180,7 +187,7 @@ public class ReplicantEndpoint {
         }
         _sessionManager.setDatasetCacheVersions(session, datasetCacheVersions);
 
-        sendOk(session.getWebSocketSession(), request.getInt(Messages.Common.REQUEST_ID));
+        sendOk(session, request.getInt(Messages.Common.REQUEST_ID));
     }
 
     private void onMalformedMessage(@NonNull final ReplicantSession replicantSession, @NonNull final String message) {
@@ -191,8 +198,7 @@ public class ReplicantEndpoint {
         closeWithError(replicantSession, "Unknown request type", JsonEncoder.encodeUnknownRequestType(request));
     }
 
-    private void onSubscribe(@NonNull final ReplicantSession replicantSession, @NonNull final JsonObject request)
-            throws IOException {
+    private void onSubscribe(@NonNull final ReplicantSession replicantSession, @NonNull final JsonObject request) {
         final var datasetAddress = DatasetAddress.parse(request.getString(Messages.Common.DATASET_ADDRESS));
         final var dataset = getDataset(datasetAddress.datasetId());
         if (checkSubscribeRequest(replicantSession, dataset, datasetAddress)) {
@@ -206,8 +212,7 @@ public class ReplicantEndpoint {
     private boolean checkSubscribeRequest(
             @NonNull final ReplicantSession replicantSession,
             @NonNull final Dataset dataset,
-            @NonNull final DatasetAddress datasetAddress)
-            throws IOException {
+            @NonNull final DatasetAddress datasetAddress) {
         if (!dataset.getVisibility().permitsAreaOfInterestOrigin()) {
             sendErrorAndClose(
                     replicantSession,
@@ -229,8 +234,7 @@ public class ReplicantEndpoint {
     }
 
     @SuppressWarnings("DuplicatedCode")
-    private void onBulkSubscribe(@NonNull final ReplicantSession session, @NonNull final JsonObject request)
-            throws IOException {
+    private void onBulkSubscribe(@NonNull final ReplicantSession session, @NonNull final JsonObject request) {
         final var datasetAddresses = extractDatasetAddresses(request);
         if (0 != datasetAddresses.length) {
             final var datasetId = datasetAddresses[0].datasetId();
@@ -272,8 +276,7 @@ public class ReplicantEndpoint {
                 : null;
     }
 
-    private void onUnsubscribe(@NonNull final ReplicantSession replicantSession, @NonNull final JsonObject request)
-            throws IOException {
+    private void onUnsubscribe(@NonNull final ReplicantSession replicantSession, @NonNull final JsonObject request) {
         final var datasetAddress = DatasetAddress.parse(request.getString(Messages.Common.DATASET_ADDRESS));
         final var dataset = getDataset(datasetAddress.datasetId());
         if (checkUnsubscribeRequest(replicantSession, dataset, datasetAddress)) {
@@ -283,8 +286,7 @@ public class ReplicantEndpoint {
     }
 
     @SuppressWarnings("DuplicatedCode")
-    private void onBulkUnsubscribe(@NonNull final ReplicantSession session, @NonNull final JsonObject request)
-            throws IOException {
+    private void onBulkUnsubscribe(@NonNull final ReplicantSession session, @NonNull final JsonObject request) {
         final var datasetAddresses = extractDatasetAddresses(request);
         if (0 != datasetAddresses.length) {
             final var datasetId = datasetAddresses[0].datasetId();
@@ -307,8 +309,7 @@ public class ReplicantEndpoint {
     private boolean checkUnsubscribeRequest(
             @NonNull final ReplicantSession replicantSession,
             @NonNull final Dataset dataset,
-            @NonNull final DatasetAddress datasetAddress)
-            throws IOException {
+            @NonNull final DatasetAddress datasetAddress) {
         if (!dataset.getVisibility().permitsAreaOfInterestOrigin()) {
             sendErrorAndClose(
                     replicantSession,
@@ -332,8 +333,7 @@ public class ReplicantEndpoint {
     private boolean validateDatasetKey(
             @NonNull final ReplicantSession session,
             @NonNull final Dataset dataset,
-            @NonNull final DatasetAddress datasetAddress)
-            throws IOException {
+            @NonNull final DatasetAddress datasetAddress) {
         final boolean hasDatasetKey = null != datasetAddress.datasetKey();
         if (dataset.isKeyed()) {
             if (!hasDatasetKey) {
@@ -380,7 +380,7 @@ public class ReplicantEndpoint {
     }
 
     @OnError
-    public void onError(@NonNull final Session session, @NonNull final Throwable error) throws IOException {
+    public void onError(@NonNull final Session session, @NonNull final Throwable error) {
         if (LOG.isLoggable(Level.INFO)) {
             LOG.log(Level.INFO, "Error on WebSocket Session " + session.getId(), error);
         }
@@ -388,20 +388,45 @@ public class ReplicantEndpoint {
         sendErrorAndClose(session, error.toString());
     }
 
-    private void sendErrorAndClose(@NonNull final ReplicantSession session, @NonNull final String message)
-            throws IOException {
-        sendErrorAndClose(session.getWebSocketSession(), message);
+    private void sendErrorAndClose(@NonNull final ReplicantSession session, @NonNull final String message) {
+        closeWithError(session, "Unexpected error", JsonEncoder.encodeErrorMessage(message));
     }
 
-    private void sendErrorAndClose(@NonNull final Session session, @NonNull final String message) throws IOException {
-        if (session.isOpen()) {
-            WebSocketUtil.sendText(session, JsonEncoder.encodeErrorMessage(message));
-            session.close(new CloseReason(CloseReason.CloseCodes.UNEXPECTED_CONDITION, "Unexpected error"));
-        }
+    private void sendErrorAndClose(@NonNull final Session session, @NonNull final String message) {
         final var replicantSession = findReplicantSession(session);
         if (null != replicantSession) {
-            closeReplicantSession(replicantSession);
+            sendErrorAndClose(replicantSession, message);
+        } else if (session.isOpen()) {
+            if (WebSocketUtil.sendText(session, JsonEncoder.encodeErrorMessage(message))) {
+                closeUnknownSession(session);
+            } else {
+                try {
+                    _closeExecutor.execute(() -> closeUnknownSession(session));
+                } catch (final java.util.concurrent.RejectedExecutionException e) {
+                    LOG.log(Level.WARNING, "event=websocket.close.rejected webSocketSessionId=" + session.getId(), e);
+                }
+            }
         }
+    }
+
+    private static void closeUnknownSession(final Session session) {
+        try {
+            if (session.isOpen()) {
+                session.close(new CloseReason(CloseReason.CloseCodes.UNEXPECTED_CONDITION, "Unexpected error"));
+            }
+        } catch (final IOException | IllegalStateException ignored) {
+            // Already disconnected.
+        }
+    }
+
+    private void scheduleFailedSessionClose(final ReplicantSession session) {
+        _closeExecutor.execute(() -> {
+            if (findReplicantSession(session.getWebSocketSession()) == session) {
+                closeReplicantSession(session);
+            } else {
+                session.close();
+            }
+        });
     }
 
     @OnClose
@@ -431,9 +456,10 @@ public class ReplicantEndpoint {
             @NonNull final ReplicantSession replicantSession,
             @NonNull final String reason,
             @NonNull final String message) {
-        WebSocketUtil.sendText(replicantSession.getWebSocketSession(), message);
-        replicantSession.close(new CloseReason(CloseReason.CloseCodes.UNEXPECTED_CONDITION, reason));
-        closeReplicantSession(replicantSession);
+        if (replicantSession.sendText(message)) {
+            replicantSession.close(new CloseReason(CloseReason.CloseCodes.UNEXPECTED_CONDITION, reason));
+            closeReplicantSession(replicantSession);
+        }
     }
 
     private void closeReplicantSession(@NonNull final ReplicantSession replicantSession) {

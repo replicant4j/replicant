@@ -19,6 +19,9 @@ public class ReplicantResources {
     @Resource(lookup = "replicant/concurrent/ManagedExecutorService")
     private ManagedExecutorService _managedExecutorService;
 
+    @Resource(lookup = "replicant/concurrent/CleanupManagedExecutorService")
+    private ManagedExecutorService _cleanupManagedExecutorService;
+
     @Resource(lookup = "replicant/broker/maxConcurrentDrainTasks")
     private Integer _maxConcurrentDrainTasks;
 
@@ -47,6 +50,12 @@ public class ReplicantResources {
     @ReplicantSystem("ExecutorService")
     public ExecutorService executorService() {
         return _managedExecutorService;
+    }
+
+    @Produces
+    @ReplicantSystem("CleanupExecutorService")
+    public ExecutorService cleanupExecutorService() {
+        return _cleanupManagedExecutorService;
     }
 
     @Produces

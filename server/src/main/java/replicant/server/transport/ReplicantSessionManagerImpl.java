@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -324,8 +325,10 @@ public class ReplicantSessionManagerImpl implements ReplicantSessionManager {
     @Override
     @NonNull
     public ReplicantSession createSession(
-            @NonNull final Session webSocketSession, @NonNull final ReplicantSessionAuthorization authorization) {
-        final var session = new ReplicantSession(webSocketSession, authorization);
+            @NonNull final Session webSocketSession,
+            @NonNull final ReplicantSessionAuthorization authorization,
+            final Consumer<ReplicantSession> onSendFailure) {
+        final var session = new ReplicantSession(webSocketSession, authorization, onSendFailure);
         var sessionCount = 0;
         _lock.writeLock().lock();
         try {
@@ -360,6 +363,7 @@ public class ReplicantSessionManagerImpl implements ReplicantSessionManager {
             if (LOG.isLoggable(Level.FINEST)) {
                 LOG.finest("Pinging websocket for Replicant Session ID " + session.getReplicantSessionId());
             }
+            session.retryFailedClose();
             session.pingTransport();
         }
     }
@@ -408,7 +412,7 @@ public class ReplicantSessionManagerImpl implements ReplicantSessionManager {
                 final var iterator = _sessions.entrySet().iterator();
                 while (iterator.hasNext()) {
                     final var session = iterator.next().getValue();
-                    if (!session.getWebSocketSession().isOpen()) {
+                    if (!session.isWebSocketOpen()) {
                         iterator.remove();
                         removedCount++;
                     }
@@ -557,10 +561,8 @@ public class ReplicantSessionManagerImpl implements ReplicantSessionManager {
             if (!session.isSubscriptionPresent(datasetCacheEntryAddress)) {
                 return false;
             }
-            return WebSocketUtil.sendText(
-                    session.getWebSocketSession(),
-                    JsonEncoder.encodeUseDatasetCacheEntryMessage(
-                            datasetCacheEntryAddress, Objects.requireNonNull(datasetCacheVersion), requestId));
+            return session.sendText(JsonEncoder.encodeUseDatasetCacheEntryMessage(
+                    datasetCacheEntryAddress, Objects.requireNonNull(datasetCacheVersion), requestId));
         }
         final var hasDeletes = entityChangeCandidates.stream().anyMatch(EntityChangeCandidate::isDelete);
         final var datasetRootDeletedDatasetAddresses = hasDeletes
@@ -611,8 +613,7 @@ public class ReplicantSessionManagerImpl implements ReplicantSessionManager {
                                 + expansionDuration + " subscriptionChanges="
                                 + actions);
             }
-            session.sendChangeSet(requestId, commandResult, datasetCacheVersion, changeSet);
-            return true;
+            return session.sendChangeSet(requestId, commandResult, datasetCacheVersion, changeSet);
         } else {
             if (LOG.isLoggable(Level.FINE)) {
                 LOG.log(

@@ -2,6 +2,8 @@
 
 ### Unreleased
 
+* Limit each WebSocket text write completion wait to ten seconds. Retire failed connections and close them
+  outside broker workers so stalled clients cannot hold delivery slots indefinitely.
 * Retain Required Type Datasets while cacheable dependent Subscriptions are active and release them when those
   Subscriptions are removed. This prevents cached Subscriptions from leaving retained Replicas with missing metadata
   references.
