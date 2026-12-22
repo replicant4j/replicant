@@ -165,12 +165,12 @@ public final class ReplicantSession implements Serializable, Closeable {
             LOG.log(Level.FINE, () -> "Pinging websocket for Replicant Session ID " + getReplicantSessionId());
             try {
                 _webSocketSession.getBasicRemote().sendPing(null);
-            } catch (final IOException ioe) {
-                // All scenarios we can envision imply the session is shutting down, and thus can be ignored
+            } catch (final IOException | RuntimeException e) {
+                // Tyrus can throw a RuntimeException if the peer disconnects between isOpen() and sendPing().
                 LOG.log(
                         Level.FINER,
                         () -> "Websocket ping for Replicant Session ID " + getReplicantSessionId() + " generated error "
-                                + ioe);
+                                + e);
             }
         } else {
             LOG.log(

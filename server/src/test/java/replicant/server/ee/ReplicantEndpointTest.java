@@ -172,6 +172,24 @@ public final class ReplicantEndpointTest {
     }
 
     @Test
+    public void onError_releasesSessionWhenSocketAlreadyClosed() {
+        final var fixture = newFixture();
+        final var manager = new ReplicantSessionManagerImpl();
+        setField(fixture.endpoint, "_sessionManager", manager);
+        final var authorization = mock(ReplicantSessionAuthorization.class);
+        manager.createSession(fixture.session, authorization, ReplicantSession::close);
+        when(fixture.session.isOpen()).thenReturn(false);
+
+        fixture.endpoint.onError(fixture.session, new IOException("Disconnected"));
+        assertNull(manager.getSession(fixture.replicantSessionId));
+        fixture.endpoint.onClose(fixture.session);
+
+        verify(authorization).close();
+        verify(fixture.removedEvent).fire(new ReplicantSessionRemoved(fixture.replicantSessionId));
+        verifyNoInteractions(fixture.remote);
+    }
+
+    @Test
     public void onError_sendsErrorAndCloses() throws Exception {
         final var fixture = newFixture();
 

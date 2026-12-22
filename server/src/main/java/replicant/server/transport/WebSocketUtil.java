@@ -28,11 +28,12 @@ public final class WebSocketUtil {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
+            final var failure = e instanceof ExecutionException && null != e.getCause() ? e.getCause() : e;
             LOG.log(
                     Level.WARNING,
                     "event=websocket.send.failed webSocketSessionId=" + session.getId()
                             + " durationMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
-                            + " failure=" + e.getClass().getSimpleName());
+                            + " failure=" + failure.getClass().getSimpleName());
             return false;
         }
     }

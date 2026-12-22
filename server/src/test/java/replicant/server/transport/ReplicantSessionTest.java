@@ -17,10 +17,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicInteger;
 import javax.json.Json;
 import javax.json.JsonObject;
 import javax.websocket.CloseReason;
@@ -253,27 +251,6 @@ public class ReplicantSessionTest {
         } finally {
             session.getLock().unlock();
         }
-    }
-
-    @Test
-    public void rejectedCleanupIsRetriedWithoutReopeningTheConnection() throws IOException {
-        final var socket = mock(Session.class);
-        when(socket.isOpen()).thenReturn(true);
-        when(socket.getAsyncRemote()).thenThrow(new IllegalStateException());
-        final var attempts = new AtomicInteger();
-        final var session = new ReplicantSession(socket, null, failed -> {
-            if (1 == attempts.incrementAndGet()) {
-                throw new RejectedExecutionException();
-            }
-            failed.close();
-        });
-        assertFalse(session.sendText("first"));
-        assertFalse(session.isOpen());
-        verify(socket, never()).close();
-        session.retryFailedClose();
-        session.retryFailedClose();
-        verify(socket).close();
-        assertFalse(session.isOpen());
     }
 
     @Test

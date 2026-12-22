@@ -385,7 +385,11 @@ public class ReplicantEndpoint {
             LOG.log(Level.INFO, "Error on WebSocket Session " + session.getId(), error);
         }
 
-        sendErrorAndClose(session, error.toString());
+        if (session.isOpen()) {
+            sendErrorAndClose(session, error.toString());
+        } else {
+            onClose(session);
+        }
     }
 
     private void sendErrorAndClose(@NonNull final ReplicantSession session, @NonNull final String message) {

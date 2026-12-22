@@ -16,8 +16,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import javax.json.Json;
@@ -45,6 +47,40 @@ import replicant.server.runtime.EntityChangeCandidateCacheUtil;
 import replicant.server.runtime.TransactionSynchronizationRegistryUtil;
 
 public class ReplicantSessionManagerImplTest {
+    @Test
+    public void disconnectedPingDoesNotPreventRetryOfRejectedCleanup() throws IOException {
+        final var manager = new ReplicantSessionManagerImpl();
+        final var disconnecting = mock(Session.class);
+        when(disconnecting.getId()).thenReturn("disconnecting");
+        when(disconnecting.isOpen()).thenReturn(true);
+        final var remote = mock(RemoteEndpoint.Basic.class);
+        when(disconnecting.getBasicRemote()).thenReturn(remote);
+        doThrow(new RuntimeException("Disconnected")).when(remote).sendPing(any());
+        manager.createSession(disconnecting, mock(ReplicantSessionAuthorization.class), ReplicantSession::close);
+
+        final var socket = mock(Session.class);
+        when(socket.getId()).thenReturn("retired");
+        when(socket.isOpen()).thenReturn(true);
+        when(socket.getAsyncRemote()).thenThrow(new IllegalStateException());
+        final var attempts = new AtomicInteger();
+        final var session = manager.createSession(socket, mock(ReplicantSessionAuthorization.class), failed -> {
+            if (1 == attempts.incrementAndGet()) {
+                throw new RejectedExecutionException();
+            }
+            failed.close();
+        });
+        assertFalse(session.sendText("first"));
+        assertFalse(session.isOpen());
+        verify(socket, never()).close();
+
+        manager.pingSessions();
+        manager.pingSessions();
+
+        verify(remote, times(2)).sendPing(any());
+        verify(socket).close();
+        assertFalse(session.isOpen());
+    }
+
     @Test
     public void blockedPingAllowsRegistryReadsCreationAndRemoval()
             throws ExecutionException, IOException, InterruptedException, TimeoutException {
